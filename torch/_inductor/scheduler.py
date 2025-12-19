@@ -2716,6 +2716,138 @@ class Scheduler:
         with dynamo_timed("Scheduler.__init__"):
             self._init(nodes)
 
+    from torch._inductor.ir import ComputedBuffer, Pointwise
+
+    def debug_print_ir_stage(self, stage, nodes):
+        print("\n" + "=" * 120)
+        print(f"[Scheduler IR Stage] {stage}")
+        print("=" * 120)
+
+        def dump_ir(ir, indent="  "):
+            print(f"{indent}IR: {type(ir).__name__}")
+
+            # ---- ComputedBuffer：继续展开 data ----
+            if isinstance(ir, ComputedBuffer):
+                dump_ir(ir.data, indent + "  ")
+                return
+
+            # ---- 打印 inner_fn ----
+            # ranges
+            if hasattr(ir, "ranges"):
+                print(f"{indent}  ranges: {ir.ranges}")
+
+            # inner_fn
+            import inspect
+            inner_fn = getattr(ir, "inner_fn", None)
+            if inner_fn is not None:
+                print(f"{indent}  inner_fn source:")
+                try:
+                    src = inspect.getsource(inner_fn)
+                    for line in src.splitlines():
+                        print(f"{indent}    {line}")
+                except (OSError, IOError):
+                    print(f"{indent}    <source not available>")
+
+            # ---- FX 溯源（如果还有）----
+            fx = getattr(ir, "fx_node", None)
+            if fx is not None:
+                print(f"{indent}  fx: {fx.op} {fx.target}")
+
+            src = getattr(ir, "originating_fx_node", None)
+            if src is not None:
+                print(f"{indent}  origin_fx: {src.target}")
+
+        for i, node in enumerate(nodes):
+            print(f"\n[{i}] {node.get_name()} :: {type(node).__name__}")
+
+            rw = getattr(node, "read_writes", None)
+            if rw:
+                print(f"  reads : {[d.name if hasattr(d,'name') else repr(d) for d in rw.reads]}")
+                print(f"  writes: {[d.name if hasattr(d,'name') else repr(d) for d in rw.writes]}")
+
+            if hasattr(node, "node"):
+                dump_ir(node.node)
+
+        print("\n" + "=" * 120)
+
+    import inspect
+    from torch._inductor.ir import ComputedBuffer, Pointwise
+
+    def debug_print_fused_scheduler_stage(self, stage, nodes):
+        print("\n" + "=" * 120)
+        print(f"[Scheduler IR Stage - FUSED] {stage}")
+        print("=" * 120)
+
+        def dump_pointwise(pw, indent):
+            print(f"{indent}IR: Pointwise")
+
+            inner_fn = getattr(pw, "inner_fn", None)
+            if inner_fn is None:
+                return
+
+            print(f"{indent}  inner_fn:")
+            try:
+                src = inspect.getsource(inner_fn)
+                for line in src.splitlines():
+                    print(f"{indent}    {line}")
+            except Exception:
+                code = inner_fn.__code__
+                print(f"{indent}    co_names: {code.co_names}")
+                print(f"{indent}    co_consts: {code.co_consts}")
+
+        def dump_ir(ir, indent):
+            if ir is None:
+                print(f"{indent}IR: <None>")
+                return
+
+            if isinstance(ir, ComputedBuffer):
+                print(f"{indent}IR: ComputedBuffer")
+                dump_ir(ir.data, indent + "  ")
+                return
+
+            if isinstance(ir, torch._inductor.ir.Pointwise):
+                dump_pointwise(ir, indent)
+                return
+
+            # extern kernel
+            fx = getattr(ir, "fx_node", None)
+            if fx is not None:
+                print(f"{indent}IR: {type(ir).__name__}")
+                print(f"{indent}  fx: {fx.op} {fx.target}")
+                return
+
+            print(f"{indent}IR: {type(ir).__name__}")
+
+        def dump_child(child, indent):
+            print(f"{indent}- {child.get_name()} :: {type(child).__name__}")
+
+            rw = getattr(child, "read_writes", None)
+            if rw:
+                reads = [d.name if hasattr(d, "name") else repr(d) for d in rw.reads]
+                writes = [d.name if hasattr(d, "name") else repr(d) for d in rw.writes]
+                print(f"{indent}  reads : {reads}")
+                print(f"{indent}  writes: {writes}")
+
+            dump_ir(getattr(child, "node", None), indent + "  ")
+
+        for idx, node in enumerate(nodes):
+            print(f"\n[{idx}] {node.get_name()} :: {type(node).__name__}")
+
+            # ⭐ 只关心融合节点
+            if hasattr(node, "get_nodes"):
+                children = node.get_nodes()
+                if len(children) > 1:
+                    print(f"  fused_nodes ({len(children)}):")
+                    for child in children:
+                        dump_child(child, indent="    ")
+                    continue
+
+            # 非融合节点，简单打印
+            dump_child(node, indent="  ")
+
+        print("\n" + "=" * 120)
+
+
     def _init(self, nodes: list[ir.Operation]) -> None:
         super().__init__()
         V.graph.scheduler = self
@@ -2738,6 +2870,8 @@ class Scheduler:
         self.available_buffer_names.update(V.graph.constants.keys())
         for node in self.nodes:
             node.prune_deps()
+
+        self.debug_print_ir_stage("初始调度节点", self.nodes)
 
         # See [Note: Graph Partition Device Contexts]
         self.default_device_context: Optional[torch.device] = None
@@ -2780,7 +2914,13 @@ class Scheduler:
 
         self.compute_dependencies()
         self.nodes = self.topological_sort_schedule(self.nodes)
+
+        self.debug_print_ir_stage("拓扑排序后", self.nodes)
+
         self.dead_node_elimination()
+
+        self.debug_print_ir_stage("dead_node_elimination后", self.nodes)
+        
         self.name_to_fused_node = {n.get_name(): n for n in self.nodes}
         self.compute_ancestors()
 
@@ -2790,6 +2930,9 @@ class Scheduler:
 
         log_ir_pre_fusion(self.nodes)
         self.num_orig_nodes = len(self.nodes)
+
+        self.debug_print_ir_stage("融合前", self.nodes)
+
         self.create_foreach_nodes()
         self.nodes = self.topological_sort_schedule(self.nodes)
         self.logged_slow_fusion = OrderedSet[tuple[str, str]]()
@@ -2805,6 +2948,8 @@ class Scheduler:
         self.nodes = self.fuse_nodes(self.nodes)
         if config._post_fusion_custom_pass is not None:
             self.nodes = config._post_fusion_custom_pass(self.nodes)
+
+        self.debug_print_fused_scheduler_stage("融合后", self.nodes)
 
         self.merge_loops()
         self.finalize_multi_template_buffers()

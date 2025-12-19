@@ -1438,6 +1438,14 @@ class GraphLowering(torch.fx.Interpreter):
 
     def call_method(self, target: Any, args: Any, kwargs: Any) -> NoReturn:
         raise AssertionError
+    
+    def print_ir(self):
+        print("fx graph:")
+        print(V.graph.graph)
+
+        print("inductor ir:")
+        for op in self.operations:
+            print(op)
 
     # pyrefly: ignore [bad-override]
     def output(
@@ -1532,6 +1540,8 @@ class GraphLowering(torch.fx.Interpreter):
             self.num_channels_last_conv,
             self.graph_id if self.graph_id is not None else -1,
         )
+        # 打印
+        self.print_ir()
 
     def finalize(self) -> None:
         for buf in self.buffers:

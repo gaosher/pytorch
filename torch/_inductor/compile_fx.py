@@ -1309,6 +1309,10 @@ class _InProcessFxCompile(FxCompile):
                 cuda_context = get_cuda_device_context(gm)
                 with cuda_context:
                     _recursive_post_grad_passes(gm, is_inference=is_inference)
+
+                print("After post grad passes:")
+                gm.print_readable()
+
                 V.debug.fx_graph_transformed(gm, example_inputs)
                 post_grad_graphs_log.debug(
                     "%s",
@@ -2442,6 +2446,10 @@ def run_pre_grad_passes(
         )
         + f"\n\n # graph id: {id(model_.graph)}",
     )
+    
+    print("# After pre grad passes:")
+    model_.print_readable()
+    
     return model_
 
 
